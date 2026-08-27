@@ -147,7 +147,7 @@ impl<K: Ord, V, const FANOUT: usize> StackMap<K, V, FANOUT> {
     {
         if let Ok(index) = self.binary_search(key) {
             unsafe {
-                let ret = std::ptr::read(self.inner.get_unchecked(index).as_ptr()).1;
+                let (k, v) = std::ptr::read(self.inner.get_unchecked(index).as_ptr());
 
                 if index + 1 < self.len() {
                     let src = self.inner.get_unchecked(index + 1).as_ptr();
@@ -158,7 +158,12 @@ impl<K: Ord, V, const FANOUT: usize> StackMap<K, V, FANOUT> {
 
                 self.len -= 1;
 
-                Some(ret)
+                // Drop the key only after the slot has left `0..len`. Reading
+                // the entry moves the key out of the array but leaves its bytes
+                // behind, so a panicking `K::drop` before this point would let
+                // the map's destructor drop the same key again.
+                drop(k);
+                Some(v)
             }
         } else {
             None
@@ -364,5 +369,60 @@ impl<K: Ord, V, const FANOUT: usize> StackMap<K, V, FANOUT> {
 
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StackMap;
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    thread_local! {
+        static DROPS: Cell<usize> = const { Cell::new(0) };
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Boom(u64);
+
+    impl Drop for Boom {
+        fn drop(&mut self) {
+            DROPS.with(|d| d.set(d.get() + 1));
+            if ARMED.with(|a| a.replace(false)) {
+                panic!("key Drop panics");
+            }
+        }
+    }
+
+    /// A panicking key `Drop` must not leave the removed slot inside `0..len`.
+    #[test]
+    fn remove_panicking_key_drop() {
+        const N: u64 = 4;
+        DROPS.with(|d| d.set(0));
+
+        let mut m = StackMap::<Boom, u64, 8>::default();
+        for i in 0..N {
+            m.insert(Boom(i), i);
+        }
+
+        ARMED.with(|a| a.set(true));
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            m.remove(&Boom(1));
+        }));
+        ARMED.with(|a| a.set(false));
+        assert!(r.is_err(), "the armed Drop should have panicked");
+
+        drop(m);
+
+        // Four keys plus the temporary probe passed to `remove`. Fewer drops
+        // mean a leak, which is sound; more mean a key was destroyed twice.
+        let drops = DROPS.with(|d| d.get());
+        assert!(
+            drops <= N as usize + 1,
+            "{} drops for {} keys plus one probe - a key was destroyed twice",
+            drops,
+            N
+        );
     }
 }
